@@ -25,7 +25,6 @@ test_graphviz/network.pdf
 test_graphviz/network.png
 test_graphviz/network.svg
 /examples/ser/bank_without_yields_jules.ser
-/src/isl_to_xml_draft.rs
 /out_April_1/*
 /src/test.dot
 /src/test.png
