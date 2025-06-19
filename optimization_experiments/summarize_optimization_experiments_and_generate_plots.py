@@ -5,103 +5,145 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 # --- Configuration (hard-coded) ---
-input_file  = '/home/guyamir/RustroverProjects/ser/optimization_experiments/csvs/combined_outputs/combined_results.csv'
-output_dir  = '/home/guyamir/RustroverProjects/ser/optimization_experiments/plots'
+input_file            = '/home/guyamir/RustroverProjects/ser/optimization_experiments/csvs/combined_outputs/combined_results_merge_redundant_optimizations.csv'
+output_dir            = '/home/guyamir/RustroverProjects/ser/optimization_experiments/plots'
+include_timeouts      = True  # Set to False to exclude benchmarks that timeout in any combination
+filter_by_flag_sums   = True   # Set to True to only plot rows whose sum of ON flags is in allowed_sums
+allowed_flag_sums     = [0, 1, 4]  # Allowed sums of ON flags when filtering
+timeout_values        = [10000]  # List of timeout values you're interested in
 
 # Create output directory if missing
 os.makedirs(output_dir, exist_ok=True)
 
-# Read the merged CSV
+# Read data
 df = pd.read_csv(input_file)
-# Ensure time_ms is numeric; non-numeric (timeouts) → NaN
 df['time_ms_num'] = pd.to_numeric(df['time_ms'], errors='coerce')
 
-# Define filter types and metrics to process
-types = ['ser', 'json', 'both']
-metrics = ['harmonic', 'average']
-
-# Build a human-readable "combination" label from the ON flags
+# Configuration for processing
+types   = ['both']
+metric  = 'average'  # Only 'average' for now
 flag_cols = [
     'bidirectional ON',
-    'remove-redundant-parts ON',
-    'remove-redundant-sets ON',
+    'remove-redundant ON',
     'generate-less ON',
     'smart-kleene-order ON'
 ]
 
+# Set professional style
+plt.style.use('seaborn')
+professional_colors = ['#4C72B0', '#55A868', '#C44E52', '#8172B2', '#CCB974', '#64B5CD']
+
+# Build label for each row based on flags
 def make_label(row):
-    on_flags = [col.replace(' ON','') for col in flag_cols if row[col] == 1]
-    if len(on_flags) == len(flag_cols):
-        return 'all ON'
-    if not on_flags:
-        return 'none'
-    return '+'.join(on_flags)
+    flags = [col.replace(' ON','') for col in flag_cols if row[col]==1]
+    if len(flags)==0: return 'none'
+    if len(flags)==len(flag_cols): return 'all ON'
+    return '+'.join(flags)
 
 df['combination'] = df.apply(make_label, axis=1)
 
-# Harmonic‐mean function
-def harmonic_mean(x):
-    x_nonan = x.dropna()
-    return len(x_nonan) / ( (1.0 / x_nonan).sum() ) if len(x_nonan) > 0 else np.nan
-
-# Process each filter type and metric
+# Aggregation helper
 def aggregate_times(series, metric):
-    if metric == 'harmonic':
-        return harmonic_mean(series)
-    elif metric == 'average':
-        return series.dropna().mean()
-    else:
-        raise ValueError(f"Unknown metric: {metric}")
+    x = series.dropna()
+    if metric=='average': return x.mean()
+    if metric=='harmonic': return len(x)/((1.0/x).sum()) if len(x)>0 else np.nan
+    raise ValueError(f"Unknown metric: {metric}")
 
-for filter_type in types:
-    # Apply file-type filter if requested
-    if filter_type in ('json', 'ser'):
-        df_filtered = df[df['type'] == filter_type]
-    else:
-        df_filtered = df.copy()
+# Exclude benchmarks that timeout in any combination
+def filter_no_timeouts(group):
+    combos = group['combination'].unique()
+    success = group[group['terminated']==1].groupby('benchmark')['combination'].nunique()
+    valid = success[success==len(combos)].index
+    return group[group['benchmark'].isin(valid)]
 
-    # Determine distinct timeouts in this subset
-    timeouts = sorted(df_filtered['timeout_ms'].unique())
-    print(f"\nNumber of distinct timeouts for filter={filter_type}: {len(timeouts)}")
+# Precompute global timeout percentages per combination (out of all runs)
+def compute_global_timeout_pct(df_f):
+    counts = df_f.groupby('combination')['terminated'].agg(['size','sum'])
+    # size = total runs, sum = number of terminations
+    counts['timeout_pct'] = 100 * (counts['size'] - counts['sum']) / counts['size']
+    return counts['timeout_pct']
 
-    for metric in metrics:
-        for timeout_ms, group in df_filtered.groupby('timeout_ms'):
-            # Compute aggregated metric per combination and sort descending
-            agg = (
-                group
-                .groupby('combination')['time_ms_num']
-                .agg(lambda x: aggregate_times(x, metric))
-                .sort_values(ascending=False)
-            )
+# Main processing
+def process():
+    for filter_type in types:
+        # Filter by file type if needed
+        df_f = df if filter_type=='both' else df[df['type']==filter_type]
 
-            # Compute totals and terminated/timeouts as before
-            totals = group.groupby('combination')['benchmark'].nunique().reindex(agg.index)
-            terminated_counts = group.groupby('combination')['terminated'].sum().reindex(agg.index)
-            timeout_counts = totals - terminated_counts
+        # Optional flag-sum filter
+        if filter_by_flag_sums:
+            df_f = df_f[df_f[flag_cols].sum(axis=1).isin(allowed_flag_sums)]
 
-            # Print summary
-            print(f"\nSummary for filter={filter_type}, metric={metric}, timeout={timeout_ms} ms:")
-            for combo in agg.index:
-                val = agg[combo]
-                print(f"  {combo}: {val:.2f} ms, timeouts={int(timeout_counts[combo])}")
+        # Compute global timeout % for this subset
+        global_pct = compute_global_timeout_pct(df_f)
 
-            # Plot
-            fig, ax = plt.subplots(figsize=(8, max(4, len(agg)*0.5)))
-            bars = ax.barh(agg.index, agg.values)
-            ax.set_ylabel('Optimization combination')
-            ax.set_xlabel(f'{metric.capitalize()} time (ms)')
-            ax.set_title(f'Filter={filter_type}, Metric={metric}, Timeout={timeout_ms} ms')
+        # Iterate over specified timeout values instead of all in the table
+        for timeout_ms in timeout_values:
+            # Filter for the current timeout value
+            grp = df_f[df_f['timeout_ms'] == timeout_ms]
 
-            # Annotate timeout counts
-            for bar, to_count in zip(bars, timeout_counts):
-                ax.text(bar.get_width(), bar.get_y() + bar.get_height()/2, f"{int(to_count)}", va='center')
+            if grp.empty:
+                print(f"No data found for timeout value: {timeout_ms}")
+                continue
 
+            # Optionally filter out benchmarks that ever timed out
+            group = filter_no_timeouts(grp) if not include_timeouts else grp
+
+            # Compute metric values per combination
+            metric_vals = group.groupby('combination')['time_ms_num']\
+                               .agg(lambda x: aggregate_times(x, metric))\
+                               .sort_values(ascending=False)
+
+            # Plot 1: metric values
+            fig, ax = plt.subplots(figsize=(8, max(4, len(metric_vals)*0.5)), facecolor='white')
+            bars = ax.barh(metric_vals.index, metric_vals.values,
+                          color=professional_colors[0],
+                          edgecolor='white')
+
+            # Add value labels
+            for bar in bars:
+                width = bar.get_width()
+                ax.text(width + max(metric_vals.values)*0.02,
+                       bar.get_y() + bar.get_height()/2,
+                       f'{width:.1f}',
+                       ha='left', va='center')
+
+            ax.set_xlabel(f"{metric.capitalize()} time (ms)", fontsize=12)
+            ax.set_ylabel('Optimization combination', fontsize=12)
+            ax.set_title(f"{metric.capitalize()} vs Combination (timeout={timeout_ms} ms)",
+                        fontsize=14, pad=20)
+            ax.grid(axis='x', linestyle='--', alpha=0.7)
             plt.tight_layout()
+            fig.savefig(os.path.join(output_dir, f"timeout_{timeout_ms}_{metric}_times.pdf"),
+                       dpi=300, bbox_inches='tight')
+            plt.close(fig)
 
-            # Save figure with metric and filter in filename
-            out_name = f"timeout_{timeout_ms}_filter_{filter_type}_metric_{metric}.png"
-            out_path = os.path.join(output_dir, out_name)
-            plt.savefig(out_path)
-            plt.close()
+            # Plot 2: global timeout percentage (in red)
+            # Align y-axis to metric plot order
+            pct = global_pct.reindex(metric_vals.index)
+            fig2, ax2 = plt.subplots(figsize=(8, max(4, len(pct)*0.5)), facecolor='white')
+            bars2 = ax2.barh(pct.index, pct.values,
+                            color='#C44E52',  # Red color
+                            edgecolor='white')
 
-print(f"\nAll plots written to {output_dir}")
+            # Add value labels
+            for bar in bars2:
+                width = bar.get_width()
+                ax2.text(width + max(pct.values)*0.02,
+                         bar.get_y() + bar.get_height()/2,
+                         f'{width:.1f}%',
+                         ha='left', va='center')
+
+            ax2.set_xlabel('% of runs timed out (global)', fontsize=12)
+            ax2.set_ylabel('Optimization combination', fontsize=12)
+            ax2.set_title(f"Global Timeout % vs Combination",
+                         fontsize=14, pad=20)
+            ax2.grid(axis='x', linestyle='--', alpha=0.7)
+            plt.tight_layout()
+            fig2.savefig(os.path.join(output_dir, f"timeout_{timeout_ms}_global_timeout_pct.pdf"),
+                        dpi=300, bbox_inches='tight')
+            plt.close(fig2)
+
+    print(f"All plots written to {output_dir}")
+
+if __name__ == '__main__':
+    process()
